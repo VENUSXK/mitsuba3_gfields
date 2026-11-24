@@ -57,6 +57,12 @@ extern "C" __global__ void __anyhit__transmittance() {
         if (grouped)
             ray.maxt = __uint_as_float(optixGetAttribute_1());
 
+        // reuse the group factors for gaussian free-flight sampling.
+        if (grouped && (mi_ray_flags & MiSampleEllipsoids) && try_sample_fgc_group(sbt_data, e, prim_index, ray)) {
+            optixIgnoreIntersection();
+            return;
+        }
+
         // test child supports and reuse the existing per-gaussian contributions.
         for (unsigned int k = 0; k < count; ++k) {
             unsigned int child_index = first + k;

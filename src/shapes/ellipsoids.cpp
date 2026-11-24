@@ -192,9 +192,15 @@ public:
 
         Timer timer;
 
+        // consume group factors before reading per-ellipsoid attributes.
+        if (props.has_property("fgc_xz_count"))
+            load_fgc_factors(props);
         m_ellipsoids = EllipsoidsData<Float, Spectrum>(props);
         if (m_ellipsoids.count() % m_primitives_per_column != 0)
             Throw("Ellipsoid count must be divisible by primitives_per_column");
+        if (m_fgc_xz_count && (dr::width(m_fgc_xz) != primitive_count() * m_fgc_xz_count * size_t(5) ||
+                              dr::width(m_fgc_y) != primitive_count() * m_fgc_y_count * size_t(3)))
+            Throw("FGC factor rows must match the number of BVH groups");
 
         size_t ellipsoids_count_bytes = EllipsoidStructSize * sizeof(float);
         Log(Debug, "Read %i ellipsoids (%s in %s)",
@@ -219,6 +225,10 @@ public:
 
     void parameters_changed(const std::vector<std::string> &keys) override {
         m_ellipsoids.parameters_changed();
+
+        // expanded geometry edits can invalidate the packed fgc factors.
+        if (keys.empty() || string::contains(keys, "data"))
+            m_fgc_factors_current = false;
 
         if (keys.empty() || string::contains(keys, "data") || string::contains(keys, "extent") || string::contains(keys, "opacities")) {
             recompute_bbox();
@@ -481,6 +491,7 @@ public:
                 auto &attrs = self->m_ellipsoids.attributes();
                 auto it_op = attrs.find("opacities");
                 auto it_om = attrs.find("omega");
+                bool use_fgc_factors = self->m_fgc_factors_current && self->m_fgc_xz_count;
                 *static_cast<OptixEllipsoidsData *>(out) = OptixEllipsoidsData{
                     self->m_ellipsoids.extents_data().data(),
                     self->m_ellipsoids.data().data(),
@@ -488,7 +499,10 @@ public:
                     it_om != attrs.end() ? it_om.value().data() : nullptr,
                     1u,
                     self->m_primitives_per_column,
-                    (unsigned int) self->m_ellipsoids.count()
+                    (unsigned int) self->m_ellipsoids.count(),
+                    use_fgc_factors ? self->m_fgc_xz_count : 0u, use_fgc_factors ? self->m_fgc_y_count : 0u,
+                    use_fgc_factors ? self->m_fgc_xz.data() : nullptr,
+                    use_fgc_factors ? self->m_fgc_y.data() : nullptr
                 };
             };
         }
@@ -617,6 +631,27 @@ public:
 private:
     uint32_t m_kernel_type = 0;
     uint32_t m_primitives_per_column = 1;
+    uint32_t m_fgc_xz_count = 0, m_fgc_y_count = 0;
+    FloatStorage m_fgc_xz, m_fgc_y;
+    bool m_fgc_factors_current = false;
+
+    void load_fgc_factors(const Properties &props) {
+        // validate the factor layout before storing the cuda buffers.
+        if constexpr (!dr::is_cuda_v<Float>)
+            Throw("FGC BVH requires the CUDA backend");
+        auto j = props.get<uint32_t>("fgc_xz_count"), k = props.get<uint32_t>("fgc_y_count");
+        auto &xz = props.get_any<TensorXf>("fgc_xz");
+        auto &y = props.get_any<TensorXf>("fgc_y");
+        if (!j || !k || uint64_t(j) * k != m_primitives_per_column || xz.ndim() != 2 || xz.shape(1) != 5 || y.ndim() != 2 || y.shape(1) != 3)
+            Throw("FGC factors require J*K primitives per group and tensors with 5 XZ and 3 Y columns");
+
+        // retain compact geometry alongside the expanded integration arrays.
+        m_fgc_xz_count = j;
+        m_fgc_y_count = k;
+        m_fgc_xz = xz.array();
+        m_fgc_y = y.array();
+        m_fgc_factors_current = true;
+    }
 
     /// Helper routine to recompute the bounding boxes of all ellipsoids.
     void recompute_bbox() {

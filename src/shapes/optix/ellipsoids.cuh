@@ -25,6 +25,11 @@ struct OptixEllipsoidsData {
     // group consecutive gaussian supports under one acceleration primitive.
     unsigned int primitives_per_column = 1;
     unsigned int primitive_count = 0;
+    // factors are packed per group as (x, z, sx, sz, angle) and (y, sy, weight).
+    unsigned int fgc_xz_count = 0;
+    unsigned int fgc_y_count = 0;
+    const float *fgc_xz = nullptr;
+    const float *fgc_y = nullptr;
 
 #ifdef __CUDACC__
     DEVICE Vector3f center(unsigned int index) const {
@@ -51,6 +56,21 @@ struct OptixEllipsoidsData {
 };
 
 #ifdef __CUDACC__
+// evaluate the normalized axial mixture of an fgc group at a world-space y.
+DEVICE float fgc_y_density(const OptixEllipsoidsData &ellipsoid, unsigned int group_index, float y) {
+    const float *factors = ellipsoid.fgc_y + size_t(group_index) * ellipsoid.fgc_y_count * 3;
+    constexpr float inv_sqrt_two_pi = 0.3989422804014327f;
+    float density = 0.f;
+
+    // add the weighted density of each overlapping axial gaussian.
+    for (unsigned int k = 0; k < ellipsoid.fgc_y_count; ++k, factors += 3) {
+        float scale = factors[1];
+        float offset = (y - factors[0]) / scale;
+        density += factors[2] * (inv_sqrt_two_pi / scale) * expf(-0.5f * offset * offset);
+    }
+    return density;
+}
+
 // reuse the same support test for grouped traversal and per-gaussian hits.
 DEVICE bool ellipsoid_support_hit(const OptixEllipsoidsData &ellipsoid, unsigned int prim_index,
                                   const Ray3f &ray, bool include_interior, float &t, unsigned int &hit_kind) {
@@ -202,6 +222,35 @@ DEVICE bool transmittance_anyhit_ellipsoids(void* data,
     return u >= p_survive;
 }
 
+// sample the unchanged full gaussian envelope from the projected ray coefficients.
+DEVICE void sample_projected_gaussian(const OptixHitGroupData *sbt_data, unsigned int prim_index,
+                                      float ray_scale, float offset, float mass) {
+    if (!(mass > 0.f) || !isfinite(mass))
+        return;
+    float t_start = __uint_as_float(optixGetPayload_5());
+    float t0 = fmaxf(t_start / ray_scale, 0.f);
+    float t_best = __uint_as_float(optixGetPayload_2());
+
+    // reuse the per-primitive random sequence across traversal paths.
+    unsigned int seed = optixGetPayload_1();
+    float u = pcg_uniform(seed ^ (prim_index * 0x9E3779B9u));
+    float chi = -logf(fmaxf(1.f - u, 1e-38f));
+
+    // reject exhausted mass and invert the cumulative optical depth.
+    constexpr float sqrt_half = 0.7071067811865476f;
+    float arg = erff(sqrt_half * (t0 + offset)) + 2.f * chi / mass;
+    if (!(arg < 1.f))
+        return;
+    float t = ray_scale * (sqrtf(2.f) * erfinvf(arg) - offset);
+
+    // keep the same minimum-distance and primitive-id payloads.
+    if (t < t_best) {
+        optixSetPayload_2(__float_as_uint(t));
+        optixSetPayload_3(sbt_data->shape_registry_id);
+        optixSetPayload_4(prim_index);
+    }
+}
+
 /**
  * Any-hit handler for the SampleEllipsoids distance-sampling queries
  * (Scene::ray_sample_ellipsoids). Each intersected primitive draws its
@@ -273,37 +322,94 @@ DEVICE void sample_anyhit_ellipsoids(const OptixHitGroupData *sbt_data,
         }
     }
 
-    // Restart support (decomposition-tracking rounds): condition the
-    // flight on survival past t_start. World t = J * standardized t.
-    float t_start = __uint_as_float(optixGetPayload_5());
-    float t0 = fmaxf(t_start / J, 0.f);
-
-    // Envelope amplitude in density_integral's normalization (the full
-    // standardized-line optical depth is A/2 * (erf((t+B)/sqrt2) - ...)).
+    // pass the full-line envelope mass and projected origin to the sampler.
     float opacity = e.opacities ? e.opacities[prim_index] : 1.f;
     float A = opacity * J * expf(-0.5f * (C - B * B))
                       / (TwoPi * scale.x() * scale.y() * scale.z());
-    if (!(A > 0.f) || !isfinite(A)) {
-        return;
+    sample_projected_gaussian(sbt_data, prim_index, J, B, A);
+}
+
+// test the closest point on the query segment in the gaussian's local coordinates.
+DEVICE bool fgc_sampling_support_hit(const OptixEllipsoidsData &e, unsigned int child_index, const Ray3f &ray,
+                                     const Vector3f &origin, const Vector3f &direction, float direction_squared) {
+    float extent = e.extents[child_index];
+    float extent_squared = extent * extent;
+    float t = fminf(fmaxf(-dot(origin, direction) / direction_squared, 0.f), ray.maxt);
+    float distance_squared = squared_norm(origin + direction * t);
+    float tolerance = 1e-6f * (squared_norm(origin) + extent_squared);
+
+    // use the previous root test around numerically ambiguous support boundaries.
+    if (distance_squared > extent_squared + tolerance)
+        return false;
+    if (distance_squared < extent_squared - tolerance)
+        return true;
+    float hit_t;
+    unsigned int hit_kind;
+    return ellipsoid_support_hit(e, child_index, ray, true, hit_t, hit_kind);
+}
+
+// cache axial ray coordinates for the small fixed-width fgc layouts.
+template <unsigned int max_y_count>
+DEVICE void sample_fgc_group(const OptixHitGroupData *sbt_data, const OptixEllipsoidsData &e,
+                             unsigned int group_index, const Ray3f &ray) {
+    unsigned int first = group_index * e.primitives_per_column;
+    const float *xz = e.fgc_xz + size_t(group_index) * e.fgc_xz_count * 5;
+    const float *y = e.fgc_y + size_t(group_index) * e.fgc_y_count * 3;
+    Vector3f axial[max_y_count];
+
+    #pragma unroll
+    for (unsigned int k = 0; k < max_y_count; ++k) {
+        if (k >= e.fgc_y_count)
+            break;
+        float scale = y[3 * k + 1];
+        axial[k] = Vector3f((ray.o.y() - y[3 * k]) / scale, ray.d.y() / scale, scale);
     }
 
-    unsigned int seed = optixGetPayload_1();
-    float u   = pcg_uniform(seed ^ (prim_index * 0x9E3779B9u));
-    float chi = -logf(fmaxf(1.f - u, 1e-38f));
+    // project xz once per factor, reusing the existing expanded quaternion to match the rotation.
+    for (unsigned int j = 0; j < e.fgc_xz_count; ++j, xz += 5) {
+        unsigned int xz_first = first + j * e.fgc_y_count;
+        Matrix3f rotation = e.rotation(xz_first);
+        Vector3f scale(xz[2], 1.f, xz[3]);
+        Vector3f origin = rotation.transposed_prod(Vector3f(ray.o.x() - xz[0], 0.f, ray.o.z() - xz[1])) / scale;
+        Vector3f direction = rotation.transposed_prod(Vector3f(ray.d.x(), 0.f, ray.d.z())) / scale;
 
-    const float SqrtHalf = 0.7071067811865476f;
-    float arg = erff(SqrtHalf * (t0 + B)) + 2.f * chi / A;
-    if (!(arg < 1.f)) { // remaining envelope mass exhausted
-        return;
-    }
-    float th = sqrtf(2.f) * erfinvf(arg) - B;
+        // combine coordinates in expanded primitive order for support and inverse cdf sampling.
+        #pragma unroll
+        for (unsigned int k = 0; k < max_y_count; ++k) {
+            if (k >= e.fgc_y_count)
+                break;
+            unsigned int child_index = xz_first + k;
+            origin.y() = axial[k].x();
+            direction.y() = axial[k].y();
+            float direction_squared = squared_norm(direction);
+            if (!fgc_sampling_support_hit(e, child_index, ray, origin, direction, direction_squared))
+                continue;
 
-    float tw = J * th;
-    if (tw < __uint_as_float(optixGetPayload_2())) {
-        optixSetPayload_2(__float_as_uint(tw));
-        optixSetPayload_3(sbt_data->shape_registry_id);
-        optixSetPayload_4(prim_index);
+            // evaluate the same normalized full-line mass as the per-primitive sampler.
+            float ray_scale = 1.f / sqrtf(direction_squared);
+            float offset = dot(direction * ray_scale, origin);
+            float opacity = e.opacities ? e.opacities[child_index] : 1.f;
+            float mass = opacity * ray_scale * expf(-0.5f * (squared_norm(origin) - offset * offset))
+                         / (TwoPi * scale.x() * axial[k].z() * scale.z());
+            sample_projected_gaussian(sbt_data, child_index, ray_scale, offset, mass);
+        }
     }
+}
+
+// use the factored projection when support and sampling use the same ray frame.
+DEVICE bool try_sample_fgc_group(const OptixHitGroupData *sbt_data, const OptixEllipsoidsData &e,
+                                 unsigned int group_index, const Ray3f &ray) {
+    if (!e.fgc_y_count || e.fgc_y_count > 8)
+        return false;
+    if (ray.o != make_vector3f(optixGetWorldRayOrigin()) || ray.d != make_vector3f(optixGetWorldRayDirection()))
+        return false;
+
+    // limit the fully unrolled axial cache for common group widths.
+    if (e.fgc_y_count <= 4)
+        sample_fgc_group<4>(sbt_data, e, group_index, ray);
+    else
+        sample_fgc_group<8>(sbt_data, e, group_index, ray);
+    return true;
 }
 
 /**
