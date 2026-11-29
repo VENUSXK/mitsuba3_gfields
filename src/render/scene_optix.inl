@@ -46,6 +46,8 @@ struct MiOptixSceneState {
     /// follow the host scene's. Set once in init().
     uint32_t sbt_record_base = 0;
     bool compact_accel = false;
+    bool fgc_factor_mesh = false;
+    bool fgc_coverage_plane = false;
     uint32_t sbt_jit_index;
 
     /// Copies of MiOptixConfig fields, cached to avoid a hash lookup + mutex lock.
@@ -120,11 +122,11 @@ const MiOptixConfig &init_optix_config(uint32_t shape_types, bool compact) {
     }
 
     config.pipeline_compile_options.usesMotionBlur     = false;
-    // Six payload registers for the any-hit volumetric-primitive queries
+    // Seven payload registers for the any-hit volumetric-primitive queries
     // (mi ray flags + per-mode payloads: transmittance uses 3, distance
     // sampling 6, coverage collection 5 -- see optix_rt.cu); regular traces
     // pass no payloads and disable any-hit execution.
-    config.pipeline_compile_options.numPayloadValues   = 6;
+    config.pipeline_compile_options.numPayloadValues   = 7;
     config.pipeline_compile_options.numAttributeValues = 2; // the minimum legal value
     config.pipeline_compile_options.pipelineLaunchParamsVariableName = "params";
     config.pipeline_compile_options.traversableGraphFlags =
@@ -374,6 +376,13 @@ static void optix_rebuild_accel(
         const SceneIR &sd) {
     using UInt64 = dr::uint64_array_t<Float>;
     MiOptixSceneState &s = *state;
+    s.fgc_factor_mesh = false;
+    s.fgc_coverage_plane = false;
+    for (const auto &blas : sd.blases)
+        for (const auto &geometry : blas.geoms) {
+            s.fgc_factor_mesh |= geometry.fgc_factor_mesh;
+            s.fgc_coverage_plane |= geometry.fgc_coverage_plane;
+        }
 
     if (!scene->shapes().empty()) {
         scoped_optix_context guard;
@@ -702,6 +711,9 @@ void OptixAccel<Float, Spectrum>::static_shutdown() {
 //  OptixAccel<Float, Spectrum> -- ray queries
 // -----------------------------------------------------------------------
 
+// reserve the upper visibility bit for planar coverage proxies in opt-in scenes.
+static constexpr uint32_t fgc_coverage_mask = 0x80;
+
 template <typename Float, typename Spectrum>
 typename OptixAccel<Float, Spectrum>::PreliminaryIntersection3f
 OptixAccel<Float, Spectrum>::ray_intersect_preliminary(
@@ -710,7 +722,7 @@ OptixAccel<Float, Spectrum>::ray_intersect_preliminary(
     Mask active) const {
     MiOptixSceneState &s = *state;
 
-    UInt32 ray_mask(ray.mask),
+    UInt32 ray_mask(ray.mask & (s.fgc_coverage_plane ? ~fgc_coverage_mask : 0xffu)),
            ray_flags(OPTIX_RAY_FLAG_DISABLE_ANYHIT |
                      OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT),
            sbt_offset(0), sbt_stride(1), miss_sbt_index(0);
@@ -788,7 +800,7 @@ OptixAccel<Float, Spectrum>::ray_test(const Scene<Float, Spectrum> * /*scene*/,
                                       Mask active) const {
     MiOptixSceneState &s = *state;
 
-    UInt32 ray_mask(ray.mask),
+    UInt32 ray_mask(ray.mask & (s.fgc_coverage_plane ? ~fgc_coverage_mask : 0xffu)),
            ray_flags(OPTIX_RAY_FLAG_DISABLE_ANYHIT |
                      OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT |
                      OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT),
@@ -840,9 +852,9 @@ Float OptixAccel<Float, Spectrum>::ray_transmittance_ellipsoids(
     // their analytic signed optical depth (TransmittanceEllipsoids) or
     // Bernoulli-test the ray (StochasticEllipsoids); hits on other geometry
     // are accepted and block the ray. See __anyhit__transmittance.
-    UInt32 ray_mask(ray.mask),
+    UInt32 ray_mask(ray.mask & (s.fgc_coverage_plane ? ~fgc_coverage_mask : 0xffu)),
            ray_flags(OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT |
-                     OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES |
+                     (s.fgc_factor_mesh ? 0 : OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES) |
                      (stochastic ? OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT : 0)),
            sbt_offset(0), sbt_stride(1), miss_sbt_index(0);
 
@@ -853,18 +865,20 @@ Float OptixAccel<Float, Spectrum>::ray_transmittance_ellipsoids(
     if constexpr (!std::is_same_v<Single, Float>)
         ray_maxt = dr::minimum(ray_maxt, dr::Largest<Single>);
 
-    // Payloads: mi flags, per-ray RNG seed, optical-depth accumulator.
-    UInt32 p_flags(mode_flags), p_seed(seed), p_tau(0u);
+    // reach the proxy exit while preserving the physical shadow segment in the payload.
+    Single traversal_maxt = s.fgc_factor_mesh ? Single(dr::Largest<Single>) : ray_maxt;
+    UInt32 p_flags(mode_flags), p_seed(seed), p_tau(0u),
+           p_maxt(dr::reinterpret_array<UInt32, Single>(ray_maxt));
 
     uint32_t trace_args[] {
         accel_handle.index(),
         ray_o.x().index(), ray_o.y().index(), ray_o.z().index(),
         ray_d.x().index(), ray_d.y().index(), ray_d.z().index(),
-        ray_mint.index(), ray_maxt.index(), ray_time.index(),
+        ray_mint.index(), traversal_maxt.index(), ray_time.index(),
         ray_mask.index(), ray_flags.index(),
         sbt_offset.index(), sbt_stride.index(),
         miss_sbt_index.index(),
-        p_flags.index(), p_seed.index(), p_tau.index(),
+        p_flags.index(), p_seed.index(), p_tau.index(), p_maxt.index(),
     };
 
     OptixHitObjectField field = OptixHitObjectField::IsHit;
@@ -879,6 +893,7 @@ Float OptixAccel<Float, Spectrum>::ray_transmittance_ellipsoids(
     UInt32 out_flags = UInt32::steal(trace_args[15]);
     UInt32 out_seed  = UInt32::steal(trace_args[16]);
     UInt32 out_tau   = UInt32::steal(trace_args[17]);
+    UInt32::steal(trace_args[18]);
     (void) out_flags; (void) out_seed;
 
     Mask hit = UInt32::steal(hitobject_out) != 0;
@@ -921,7 +936,7 @@ OptixAccel<Float, Spectrum>::ray_sample_ellipsoids(
     // separate origin handling is needed (duplicate front/back invocations
     // are idempotent: the stateless per-primitive hash yields the same
     // flight). See sample_anyhit_ellipsoids in shapes/optix/ellipsoids.cuh.
-    UInt32 ray_mask(ray.mask),
+    UInt32 ray_mask(ray.mask & (s.fgc_coverage_plane ? ~fgc_coverage_mask : 0xffu)),
            ray_flags(OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT |
                      OPTIX_RAY_FLAG_ENFORCE_ANYHIT),
            sbt_offset(0), sbt_stride(1), miss_sbt_index(0);
@@ -937,18 +952,22 @@ OptixAccel<Float, Spectrum>::ray_sample_ellipsoids(
            p_tmin(dr::reinterpret_array<UInt32, Single>(
                Single(dr::Infinity<Single>))),
            p_win_shape(0xffffffffu), p_win_prim(0u),
-           p_tstart(dr::reinterpret_array<UInt32, Single>(Single(t_start)));
+           p_tstart(dr::reinterpret_array<UInt32, Single>(Single(t_start))),
+           p_maxt(dr::reinterpret_array<UInt32, Single>(ray_maxt));
+
+    // traverse far enough to reach the exit of a shell containing the ray segment.
+    Single traversal_maxt = s.fgc_factor_mesh ? Single(dr::Largest<Single>) : ray_maxt;
 
     uint32_t trace_args[] {
         accel_handle.index(),
         ray_o.x().index(), ray_o.y().index(), ray_o.z().index(),
         ray_d.x().index(), ray_d.y().index(), ray_d.z().index(),
-        ray_mint.index(), ray_maxt.index(), ray_time.index(),
+        ray_mint.index(), traversal_maxt.index(), ray_time.index(),
         ray_mask.index(), ray_flags.index(),
         sbt_offset.index(), sbt_stride.index(),
         miss_sbt_index.index(),
         p_flags.index(), p_seed.index(), p_tmin.index(),
-        p_win_shape.index(), p_win_prim.index(), p_tstart.index(),
+        p_win_shape.index(), p_win_prim.index(), p_tstart.index(), p_maxt.index(),
     };
 
     bool has_instances = !scene->m_shapegroups.empty();
@@ -977,10 +996,12 @@ OptixAccel<Float, Spectrum>::ray_sample_ellipsoids(
     UInt32::steal(trace_args[15]); // release rewritten flags/seed/t_start
     UInt32::steal(trace_args[16]);
     UInt32::steal(trace_args[20]);
+    UInt32::steal(trace_args[21]);
 
     // Committed hit = closest non-ellipsoid surface (if any), recovered
     // exactly like ray_intersect_preliminary.
-    Mask valid_hit = active & (UInt32::steal(hitobject_out[0]) != 0);
+    Single surface_t = dr::reinterpret_array<Single, UInt32>(UInt32::steal(hitobject_out[1]));
+    Mask valid_hit = active & (UInt32::steal(hitobject_out[0]) != 0) & (surface_t <= ray_maxt);
     UInt64 hitobject_sbt_ptr = UInt64::steal(hitobject_out[5]);
     uint32_t shape_id_idx = jit_optix_sbt_data_load(
         hitobject_sbt_ptr.index(), VarType::UInt32, 0, valid_hit.index());
@@ -988,7 +1009,7 @@ OptixAccel<Float, Spectrum>::ray_sample_ellipsoids(
     PreliminaryIntersection3f pi;
     pi.valid      = valid_hit;
     pi.t          = dr::select(valid_hit,
-        Float(dr::reinterpret_array<Single, UInt32>(UInt32::steal(hitobject_out[1]))),
+        Float(surface_t),
         dr::Infinity<Float>);
     pi.prim_uv[0] = dr::reinterpret_array<Single, UInt32>(UInt32::steal(hitobject_out[2]));
     pi.prim_uv[1] = dr::reinterpret_array<Single, UInt32>(UInt32::steal(hitobject_out[3]));
@@ -1028,6 +1049,15 @@ OptixAccel<Float, Spectrum>::ray_collect_ellipsoids(
     if constexpr (!std::is_same_v<Single, Float>)
         ray_maxt = dr::minimum(ray_maxt, dr::Largest<Single>);
 
+    // trace through the xz proxies and keep the physical query height in a payload.
+    UInt32 p_query_y = dr::reinterpret_array<UInt32>(ray_o.y());
+    if (s.fgc_coverage_plane) {
+        ray_mask = dr::select((ray_mask & 1u) != 0u, fgc_coverage_mask, 0u);
+        ray_o.y() = -1.f;
+        ray_d = dr::Array<Single, 3>(0.f, 1.f, 0.f);
+        ray_maxt = 2.f;
+    }
+
     // Per-ray slot addresses are resolved by the caller OUTSIDE symbolic
     // regions (mi.device_address(buffer) + slot * 2 * capacity * 4): the
     // buffer's device pointer cannot be queried while recording a
@@ -1046,7 +1076,7 @@ OptixAccel<Float, Spectrum>::ray_collect_ellipsoids(
         sbt_offset.index(), sbt_stride.index(),
         miss_sbt_index.index(),
         p_flags.index(), p_count.index(), p_lo.index(), p_hi.index(),
-        p_cap.index(),
+        p_cap.index(), p_query_y.index(),
     };
 
     OptixHitObjectField field = OptixHitObjectField::IsHit;
@@ -1062,6 +1092,7 @@ OptixAccel<Float, Spectrum>::ray_collect_ellipsoids(
     UInt32::steal(trace_args[17]);
     UInt32::steal(trace_args[18]);
     UInt32::steal(trace_args[19]);
+    UInt32::steal(trace_args[20]);
     UInt32::steal(hitobject_out);
 
     // NOTE for callers: the collected pairs are raw device writes the JIT

@@ -161,20 +161,44 @@ public:
 
         Timer timer;
 
+        int64_t fgc_y_count = props.get<int64_t>("fgc_y_count", 0);
+        int64_t fgc_primitive_offset = props.get<int64_t>("fgc_primitive_offset", 0);
+        m_fgc_delta_tracking = props.get<bool>("fgc_delta_tracking", false);
+        m_fgc_mixture_sampling = props.get<bool>("fgc_mixture_sampling", false);
         m_ellipsoids = EllipsoidsData<Float, Spectrum>(props);
+        if (fgc_y_count < 0 || (fgc_y_count && (!dr::is_cuda_v<Float> ||
+            m_ellipsoids.count() == 0 || m_ellipsoids.count() % fgc_y_count)))
+            Throw("FGC mesh requires CUDA and a complete set of Y factors per shell");
+        m_fgc_y_count = (uint32_t) fgc_y_count;
+        if (fgc_primitive_offset < 0 || uint64_t(fgc_primitive_offset) + m_ellipsoids.count() > UINT32_MAX)
+            Throw("FGC mesh primitive offset is out of range");
+        m_fgc_primitive_offset = (uint32_t) fgc_primitive_offset;
 
         std::string_view shell_type = "default";
         if (props.has_property("shell")) {
             if (props.type("shell") == Properties::Type::String) {
                 shell_type = props.get<std::string_view>("shell");
-                if (shell_type != "box" && shell_type != "default" && shell_type != "ico_sphere" && shell_type != "uv_sphere")
-                    Throw("Shell type '%s' is not supported. Should be one of: [\"default\", \"box\", \"ico_sphere\", \"uv_sphere\"]", shell_type);
+                if (shell_type != "box" && shell_type != "default" && shell_type != "ico_sphere" &&
+                    shell_type != "uv_sphere" && shell_type != "fgc_xz_plane")
+                    Throw("Unsupported shell type '%s'", shell_type);
             } else {
                 shell_type = "mesh";
             }
         }
 
-        if (shell_type == "box") {
+        // use two coplanar triangles per xz footprint for point coverage.
+        m_fgc_coverage_plane = shell_type == "fgc_xz_plane";
+        if (m_fgc_delta_tracking && (shell_type != "box" || !m_fgc_y_count || m_fgc_y_count > 8))
+            Throw("FGC delta tracking requires a box and 1 to 8 Y factors");
+        if (m_fgc_mixture_sampling && (m_fgc_delta_tracking || shell_type != "box" || !m_fgc_y_count || m_fgc_y_count > 4))
+            Throw("FGC mixture sampling requires a box with 1 to 4 Y factors and delta tracking disabled");
+        if ((m_fgc_coverage_plane && !m_fgc_y_count) ||
+            (m_fgc_y_count && !m_fgc_coverage_plane && shell_type != "box"))
+            Throw("FGC mesh requires grouped factors and a box or fgc_xz_plane shell");
+        if (m_fgc_coverage_plane) {
+            m_shell_vertices = {{-1, 0, -1}, {-1, 0, 1}, {1, 0, 1}, {1, 0, -1}};
+            m_shell_faces = {{0, 1, 2}, {0, 2, 3}};
+        } else if (shell_type == "box") {
             Log(Debug, "Load box shell template (12 triangles)");
             m_shell_vertices = box_vertices;
             m_shell_faces    = box_faces;
@@ -233,8 +257,8 @@ public:
             }
         }
 
-        // Scale vertex positions of shell to ensure that it full encapsulates the unit sphere
-        {
+        // keep the unit proxy box conservative; the ordinary shell uses its legacy normalization.
+        if (!m_fgc_y_count) {
             InputFloat scaling = dr::Largest<InputFloat>;
             for (size_t i = 0; i < m_shell_faces.size(); ++i) {
                 InputPoint3f v0 = m_shell_vertices[m_shell_faces[i][0]];
@@ -272,7 +296,7 @@ public:
     void parameters_changed(const std::vector<std::string> &keys) override {
         m_ellipsoids.parameters_changed();
 
-        if (keys.empty() || string::contains(keys, "data")) {
+        if (keys.empty() || string::contains(keys, "data") || (m_fgc_y_count && string::contains(keys, "extent"))) {
             recompute_mesh();
         }
 
@@ -328,6 +352,8 @@ public:
 
         // Divide by the number of faces per Gaussians
         si.prim_index /= (uint32_t) m_shell_faces.size();
+        if (m_fgc_y_count)
+            si.prim_index *= m_fgc_y_count;
 
         // Embree (custom filter) and OptiX (TrianglesCulled) cull backfaces so
         // the volprim integrator sees one entry hit per primitive. Metal reports
@@ -403,24 +429,48 @@ public:
 
 private:
     uint32_t m_kernel_type = 0;
+    uint32_t m_fgc_y_count = 0;
+    bool m_fgc_coverage_plane = false;
+    bool m_fgc_delta_tracking = false;
+    bool m_fgc_mixture_sampling = false;
+    uint32_t m_fgc_primitive_offset = 0;
 
     void recompute_mesh() {
         if constexpr (dr::is_jit_v<Float>) {
-            UInt32 idx = dr::arange<UInt32>(m_ellipsoids.count());
-
-            auto ellipsoid = m_ellipsoids.template get_ellipsoid<Float>(idx);
+            uint32_t children = m_fgc_y_count ? m_fgc_y_count : 1;
+            uint32_t shell_count = (uint32_t) m_ellipsoids.count() / children;
+            UInt32 idx = dr::arange<UInt32>(shell_count);
+            UInt32 first = idx * children;
+            auto ellipsoid = m_ellipsoids.template get_ellipsoid<Float>(first);
             auto rot = dr::quat_to_matrix<Matrix3f>(ellipsoid.quat);
+            Vector3f radii = ellipsoid.scale * m_ellipsoids.template extents<Float>(first);
+
+            // enclose the shared xz factor and all of its finite y supports.
+            if (m_fgc_y_count) {
+                Float lower = ellipsoid.center.y() - radii.y();
+                Float upper = ellipsoid.center.y() + radii.y();
+                for (uint32_t k = 1; k < children; ++k) {
+                    UInt32 child = first + k;
+                    auto e = m_ellipsoids.template get_ellipsoid<Float>(child);
+                    auto radius = e.scale * m_ellipsoids.template extents<Float>(child);
+                    lower = dr::minimum(lower, e.center.y() - radius.y());
+                    upper = dr::maximum(upper, e.center.y() + radius.y());
+                    radii = dr::maximum(radii, radius);
+                }
+                ellipsoid.center.y() = m_fgc_coverage_plane ? Float(0.f) : (lower + upper) * .5f;
+                radii.y() = (upper - lower) * .5f;
+                radii *= 1.00001f;
+            }
 
             const AffineTransform4f& to_world = AffineTransform4f::translate(ellipsoid.center) *
                                           AffineTransform4f(rot) *
-                                          AffineTransform4f::scale(ellipsoid.scale) *
-                                          AffineTransform4f::scale(m_ellipsoids.template extents<Float>(idx));
+                                          AffineTransform4f::scale(radii);
 
             int nb_vertices = (int) m_shell_vertices.size();
             int nb_faces    = (int) m_shell_faces.size();
 
-            uint32_t vertex_count = (uint32_t) (m_ellipsoids.count() * nb_vertices);
-            uint32_t face_count   = (uint32_t) (m_ellipsoids.count() * nb_faces);
+            uint32_t vertex_count = shell_count * nb_vertices;
+            uint32_t face_count   = shell_count * nb_faces;
 
             bool initialized = (vertex_count != m_vertex_count) || (face_count != m_face_count);
 
@@ -449,7 +499,7 @@ private:
             m_vertex_positions_ptr = m_vertex_positions.data();
             m_faces_ptr = m_faces.data();
 #endif
-            if (initialized)
+            if (initialized || m_fgc_y_count)
                 recompute_bbox();
             mark_dirty();
         } else {
@@ -508,6 +558,8 @@ private:
         // Mesh::describe() tags this as plain Triangles. Refine it to the
         // back-face-culled bucket (the only kind both GPU backends cull).
         g.kind = ShapeIR::Kind::TrianglesCulled;
+        g.fgc_factor_mesh = m_fgc_y_count != 0 && !m_fgc_coverage_plane;
+        g.fgc_coverage_plane = m_fgc_coverage_plane;
 
 #if defined(MI_ENABLE_CUDA)
         if constexpr (dr::is_cuda_v<Float>) {
@@ -526,7 +578,11 @@ private:
                     self->m_ellipsoids.data().data(),
                     it_op != attrs.end() ? it_op.value().data() : nullptr,
                     it_om != attrs.end() ? it_om.value().data() : nullptr,
-                    (unsigned int) self->m_shell_faces.size()
+                    (unsigned int) self->m_shell_faces.size(),
+                    self->m_fgc_y_count ? self->m_fgc_y_count : 1u,
+                    (uint32_t) self->m_ellipsoids.count(),
+                    0u, self->m_fgc_y_count, nullptr, nullptr, nullptr,
+                    self->m_fgc_primitive_offset, self->m_fgc_delta_tracking, self->m_fgc_mixture_sampling
                 };
             };
         }

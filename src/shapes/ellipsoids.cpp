@@ -196,11 +196,18 @@ public:
         if (props.has_property("fgc_xz_count"))
             load_fgc_factors(props);
         m_ellipsoids = EllipsoidsData<Float, Spectrum>(props);
+        // lut proxies use one explicit box per geometry record.
+        if (props.has_property("fgc_lut_bounds")) {
+            const auto &bounds = props.get_any<TensorXf>("fgc_lut_bounds");
+            if (!dr::is_cuda_v<Float> || m_primitives_per_column != 1 || bounds.ndim() != 2
+                || bounds.shape(0) != m_ellipsoids.count() || bounds.shape(1) != 6)
+                Throw("FGC LUT bounds require one row of six values per CUDA proxy");
+            m_fgc_lut_bounds = bounds.array();
+        }
         if (m_ellipsoids.count() % m_primitives_per_column != 0)
             Throw("Ellipsoid count must be divisible by primitives_per_column");
-        if (m_fgc_xz_count && (dr::width(m_fgc_xz) != primitive_count() * m_fgc_xz_count * size_t(5) ||
-                              dr::width(m_fgc_y) != primitive_count() * m_fgc_y_count * size_t(3)))
-            Throw("FGC factor rows must match the number of BVH groups");
+        if (m_fgc_xz_count)
+            validate_fgc_group_count();
 
         size_t ellipsoids_count_bytes = EllipsoidStructSize * sizeof(float);
         Log(Debug, "Read %i ellipsoids (%s in %s)",
@@ -229,6 +236,8 @@ public:
         // expanded geometry edits can invalidate the packed fgc factors.
         if (keys.empty() || string::contains(keys, "data"))
             m_fgc_factors_current = false;
+        if (!m_fgc_factors_current || string::contains(keys, "extent") || string::contains(keys, "opacities"))
+            m_fgc_grid_current = false;
 
         if (keys.empty() || string::contains(keys, "data") || string::contains(keys, "extent") || string::contains(keys, "opacities")) {
             recompute_bbox();
@@ -502,8 +511,11 @@ public:
                     (unsigned int) self->m_ellipsoids.count(),
                     use_fgc_factors ? self->m_fgc_xz_count : 0u, use_fgc_factors ? self->m_fgc_y_count : 0u,
                     use_fgc_factors ? self->m_fgc_xz.data() : nullptr,
-                    use_fgc_factors ? self->m_fgc_y.data() : nullptr
+                    use_fgc_factors ? self->m_fgc_y.data() : nullptr,
+                    use_fgc_factors && self->m_fgc_grid_current ? self->m_fgc_grid.data() : nullptr
                 };
+                if (dr::width(self->m_fgc_lut_bounds))
+                    static_cast<OptixEllipsoidsData *>(out)->fgc_lut_bounds = self->m_fgc_lut_bounds.data();
             };
         }
 #endif
@@ -631,8 +643,10 @@ public:
 private:
     uint32_t m_kernel_type = 0;
     uint32_t m_primitives_per_column = 1;
+    FloatStorage m_fgc_lut_bounds;
     uint32_t m_fgc_xz_count = 0, m_fgc_y_count = 0;
-    FloatStorage m_fgc_xz, m_fgc_y;
+    FloatStorage m_fgc_xz, m_fgc_y, m_fgc_grid;
+    bool m_fgc_grid_current = false;
     bool m_fgc_factors_current = false;
 
     void load_fgc_factors(const Properties &props) {
@@ -642,8 +656,9 @@ private:
         auto j = props.get<uint32_t>("fgc_xz_count"), k = props.get<uint32_t>("fgc_y_count");
         auto &xz = props.get_any<TensorXf>("fgc_xz");
         auto &y = props.get_any<TensorXf>("fgc_y");
-        if (!j || !k || uint64_t(j) * k != m_primitives_per_column || xz.ndim() != 2 || xz.shape(1) != 5 || y.ndim() != 2 || y.shape(1) != 3)
-            Throw("FGC factors require J*K primitives per group and tensors with 5 XZ and 3 Y columns");
+        bool valid_proxy_size = m_primitives_per_column == k || m_primitives_per_column == uint64_t(j) * k;
+        if (!j || !k || !valid_proxy_size || xz.ndim() != 2 || xz.shape(1) != 5 || y.ndim() != 2 || y.shape(1) != 3)
+            Throw("FGC requires K or J*K primitives per BVH proxy and tensors with 5 XZ and 3 Y columns");
 
         // retain compact geometry alongside the expanded integration arrays.
         m_fgc_xz_count = j;
@@ -651,6 +666,29 @@ private:
         m_fgc_xz = xz.array();
         m_fgc_y = y.array();
         m_fgc_factors_current = true;
+        if (props.has_property("fgc_grid"))
+            load_fgc_sampling_grid(props);
+    }
+
+    void load_fgc_sampling_grid(const Properties &props) {
+        // one grid covers one full logical fgc group.
+        auto &grid = props.get_any<TensorXf>("fgc_grid");
+        if (m_fgc_xz_count > 32 || m_fgc_y_count > 8 || m_primitives_per_column <= 1 ||
+            m_primitives_per_column != uint64_t(m_fgc_xz_count) * m_fgc_y_count || grid.ndim() != 2 || grid.shape(1) != 54)
+            Throw("Invalid FGC grid sampling layout");
+        m_fgc_grid = grid.array();
+        m_fgc_grid_current = true;
+    }
+
+    void validate_fgc_group_count() const {
+        // factor buffers follow logical groups even when a group has several bvh proxies.
+        uint64_t group_size = uint64_t(m_fgc_xz_count) * m_fgc_y_count;
+        uint64_t group_count = m_ellipsoids.count() / group_size;
+        if (m_ellipsoids.count() % group_size || dr::width(m_fgc_xz) != group_count * m_fgc_xz_count * 5 ||
+            dr::width(m_fgc_y) != group_count * m_fgc_y_count * 3)
+            Throw("FGC factor rows must match the number of logical groups");
+        if (m_fgc_grid_current && dr::width(m_fgc_grid) != group_count * 54)
+            Throw("FGC grid rows must match the number of logical groups");
     }
 
     /// Helper routine to recompute the bounding boxes of all ellipsoids.
@@ -675,6 +713,13 @@ private:
             );
 
             BoundingBox3f bbox(ellipsoid.center - delta, ellipsoid.center + delta);
+            // use the exact texture domains for lut proxy geometry.
+            if (dr::width(m_fgc_lut_bounds)) {
+                for (uint32_t axis = 0; axis < 3; ++axis) {
+                    bbox.min[axis] = dr::gather<Float>(m_fgc_lut_bounds, 6 * idx + axis);
+                    bbox.max[axis] = dr::gather<Float>(m_fgc_lut_bounds, 6 * idx + axis + 3);
+                }
+            }
 
             // union every column's gaussian supports into one conservative box.
             if (m_primitives_per_column > 1) {

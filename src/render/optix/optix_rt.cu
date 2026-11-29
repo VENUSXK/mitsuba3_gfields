@@ -43,6 +43,7 @@ extern "C" __global__ void __anyhit__transmittance() {
     unsigned int shape_type = sbt_data->shape_type;
     unsigned int prim_index = optixGetPrimitiveIndex();
     unsigned int mi_ray_flags = optixGetPayload_0();
+    bool shadow = (mi_ray_flags & (MiTransmittanceEllipsoids | MiStochasticEllipsoids)) != 0;
 
     bool is_ellipsoids =
         shape_type == (unsigned int) ShapeType::EllipsoidsMesh ||
@@ -50,6 +51,46 @@ extern "C" __global__ void __anyhit__transmittance() {
 
     if (is_ellipsoids) {
         const OptixEllipsoidsData &e = *((const OptixEllipsoidsData *) sbt_data->data);
+        // collect lut box ids with the existing bounded per-ray buffer.
+        if (e.fgc_lut_bounds) {
+            if (mi_ray_flags & MiCollectEllipsoids)
+                append_covering_ellipsoid(sbt_data, prim_index);
+            optixIgnoreIntersection();
+            return;
+        }
+        // use planes for coverage and box exits for free-flight and shadow rays.
+        if (shape_type == (unsigned int) ShapeType::EllipsoidsMesh && e.fgc_y_count) {
+            if (e.subprimitive_count == 2) {
+                if (mi_ray_flags & MiCollectEllipsoids)
+                    collect_fgc_factor_plane(sbt_data, e, prim_index);
+            } else if (optixIsBackFaceHit()) {
+                Ray3f ray = get_ray();
+                if (mi_ray_flags & MiSampleEllipsoids) {
+                    ray.maxt = __uint_as_float(optixGetPayload_6());
+                    if (e.fgc_mixture_sampling)
+                        sample_fgc_factor_mixture(sbt_data, e, prim_index, ray);
+                    else {
+                        bool tracked = e.fgc_delta_tracking && (e.fgc_y_count <= 4
+                            ? sample_fgc_factor_delta_tracking<4>(sbt_data, e, prim_index, ray)
+                            : sample_fgc_factor_delta_tracking<8>(sbt_data, e, prim_index, ray));
+                        if (!tracked)
+                            sample_fgc_factor_mesh(sbt_data, e, prim_index, ray);
+                    }
+                } else if (shadow) {
+                    ray.maxt = __uint_as_float(optixGetPayload_3());
+                    if (transmittance_fgc_factor_mesh(e, prim_index, mi_ray_flags, ray))
+                        return;
+                }
+            }
+            optixIgnoreIntersection();
+            return;
+        }
+        // preserve front-face shadow semantics for regular meshes and ignore hits past the emitter.
+        if (shadow && (optixGetRayTmax() > __uint_as_float(optixGetPayload_3()) ||
+                       (shape_type == (unsigned int) ShapeType::EllipsoidsMesh && optixIsBackFaceHit()))) {
+            optixIgnoreIntersection();
+            return;
+        }
         bool grouped = shape_type == (unsigned int) ShapeType::Ellipsoids && e.primitives_per_column > 1;
         unsigned int count = grouped ? e.primitives_per_column : 1;
         unsigned int first = grouped ? prim_index * count : prim_index;
@@ -82,7 +123,8 @@ extern "C" __global__ void __anyhit__transmittance() {
                 return;
         }
         optixIgnoreIntersection();
-    } else if (mi_ray_flags & MiCollectEllipsoids) {
+    } else if ((mi_ray_flags & MiCollectEllipsoids) ||
+               (shadow && optixGetRayTmax() > __uint_as_float(optixGetPayload_3()))) {
         optixIgnoreIntersection();
     }
     // else: accept the hit (opaque blocker; in sample mode the committed

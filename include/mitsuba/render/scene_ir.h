@@ -65,6 +65,8 @@ struct ShapeIR {
     const void *vertex_ptr = nullptr;
     const void *index_ptr = nullptr;
     size_t vertex_count = 0, face_count = 0;
+    bool fgc_factor_mesh = false;
+    bool fgc_coverage_plane = false;
 
     // --- Curve (linear / b-spline) ---
 
